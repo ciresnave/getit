@@ -94,6 +94,11 @@ fn decode(part: &str) -> Result<String, String> {
 }
 
 #[cfg(feature = "ftp")]
+fn server_address(url: &Url, host: &str) -> String {
+    format!("{}:{}", host, url.port().unwrap_or(21))
+}
+
+#[cfg(feature = "ftp")]
 fn get_ftp(url: &Url, allow_plaintext: bool) -> Result<Bytes, String> {
     use suppaftp::native_tls::TlsConnector;
     use suppaftp::{NativeTlsConnector, NativeTlsFtpStream};
@@ -104,7 +109,7 @@ fn get_ftp(url: &Url, allow_plaintext: bool) -> Result<Bytes, String> {
         .filter(|host| !host.is_empty())
         .ok_or_else(|| "Invalid FTP URL: missing host".to_string())?;
     let name = address.trim_start_matches('[').trim_end_matches(']');
-    let server = format!("{}:{}", address, url.port().unwrap_or(21));
+    let server = server_address(url, address);
     let user = decode(url.username())?;
     let password = decode(url.password().unwrap_or(""))?;
     let path = decode(url.path())?;
@@ -182,6 +187,12 @@ mod tests {
     /// lines it receives.
     #[cfg(feature = "ftp")]
     fn mock_ftp_server(body: &'static [u8]) -> (u16, Arc<Mutex<Vec<String>>>) {
+        ftp_server(body, "502 no TLS here")
+    }
+
+    /// `auth` answers `AUTH`. After a `234` the server sends bytes that are not TLS.
+    #[cfg(feature = "ftp")]
+    fn ftp_server(body: &'static [u8], auth: &'static str) -> (u16, Arc<Mutex<Vec<String>>>) {
         let control = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = control.local_addr().unwrap().port();
         let commands = Arc::new(Mutex::new(Vec::new()));
@@ -195,7 +206,12 @@ mod tests {
                 while let Some(Ok(line)) = lines.next() {
                     seen.lock().unwrap().push(line.clone());
                     let reply = match line.split(' ').next().unwrap_or("") {
-                        "AUTH" => "502 no TLS here".to_string(),
+                        "AUTH" if auth.starts_with("234") => {
+                            let reply = format!("{auth}\r\nnot a TLS record\r\n");
+                            stream.write_all(reply.as_bytes()).unwrap();
+                            break;
+                        }
+                        "AUTH" => auth.to_string(),
                         "USER" => "331 password please".to_string(),
                         "PASS" if line.ends_with("wrong") => "530 no".to_string(),
                         "PASS" => "230 logged in".to_string(),
@@ -316,6 +332,50 @@ mod tests {
     async fn ftp_needs_the_ftp_feature() {
         let err = get("ftp://u:p@localhost/f").await.unwrap_err();
         assert_eq!(err, "Unsupported scheme: ftp");
+    }
+
+    #[cfg(feature = "ftp")]
+    #[tokio::test]
+    async fn ftp_failed_tls_handshake_is_refused_unless_plaintext_is_allowed() {
+        let (port, commands) = ftp_server(b"after all", "234 go ahead");
+        let url = format!("ftp://u:p@localhost:{port}/f");
+        let err = get(&url).await.unwrap_err();
+        assert!(err.starts_with("Failed to secure FTP connection"), "{err}");
+        assert!(!commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("PASS")));
+
+        let bytes = get_allowing_plaintext_ftp(&url).await.unwrap();
+        assert_eq!(&bytes[..], b"after all");
+    }
+
+    #[cfg(feature = "ftp")]
+    #[test]
+    fn ftp_port_defaults_to_21() {
+        let server = |url| server_address(&Url::parse(url).unwrap(), "host");
+        assert_eq!(server("ftp://host/f"), "host:21");
+        assert_eq!(server("ftps://host/f"), "host:21");
+        assert_eq!(server("ftp://host:2121/f"), "host:2121");
+    }
+
+    #[tokio::test]
+    async fn a_slow_big_http_reply_is_read_whole() {
+        const SIZE: usize = 20 * 1024 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            thread::sleep(std::time::Duration::from_secs(3));
+            let head =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\nConnection: close\r\n\r\n");
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&vec![7; SIZE]).unwrap();
+        });
+        assert_eq!(get(&url).await.unwrap().len(), SIZE);
     }
 
     #[tokio::test]
