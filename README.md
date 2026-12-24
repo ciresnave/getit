@@ -20,8 +20,9 @@ async fn main() -> Result<(), String> {
 `get(source: &str)` returns `Result<bytes::Bytes, String>` (to name the type, add
 `bytes = "1"`). It must run inside a Tokio runtime.
 Relative paths are resolved against the current directory, HTTP redirects are followed,
-and `getit` sets no timeout or size limit of its own (wrap the call in
-`tokio::time::timeout` if you need one).
+and a server that sends nothing for 30 seconds, while connecting or later, is an error.
+There is no limit on the size of a file or on the time a whole transfer takes (wrap the call
+in `tokio::time::timeout` if you need one).
 
 ## What you can pass
 

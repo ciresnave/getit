@@ -3,17 +3,26 @@
 //! See [`get`].
 
 use bytes::Bytes;
+#[cfg(feature = "ftp")]
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use url::Url;
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
+/// How long a server may send nothing before the request is given up.
+const STALL_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+
 /// Gets the contents of a file path or a `file`, `http`, `https`, `ftp` or `ftps` URL.
 ///
 /// Anything that does not parse as a URL, and anything whose scheme is a single letter
 /// (a Windows drive, as in `C:\\dir\\file`), is read as a file path.
+///
+/// Connecting, and each wait for the server to send more, is given up after 30 seconds.
+/// The whole transfer has no time limit.
 ///
 /// An HTTP error status (4xx or 5xx) is an error. FTP connections must upgrade to TLS;
 /// see [`get_allowing_plaintext_ftp`] for servers that cannot.
@@ -70,7 +79,14 @@ async fn get_file(path: PathBuf) -> Result<Bytes, String> {
 }
 
 async fn get_http(url: Url) -> Result<Bytes, String> {
-    let response = reqwest::get(url)
+    let client = reqwest::Client::builder()
+        .connect_timeout(STALL_TIMEOUT)
+        .read_timeout(STALL_TIMEOUT)
+        .build()
+        .map_err(|err| format!("Request failed: {}", err))?;
+    let response = client
+        .get(url)
+        .send()
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|err| format!("Request failed: {}", err))?;
@@ -98,10 +114,32 @@ fn server_address(url: &Url, host: &str) -> String {
     format!("{}:{}", host, url.port().unwrap_or(21))
 }
 
+/// Connects with a time limit, and limits how long each read and write may wait.
+#[cfg(feature = "ftp")]
+fn dial(address: SocketAddr) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect_timeout(&address, STALL_TIMEOUT)?;
+    stream.set_read_timeout(Some(STALL_TIMEOUT))?;
+    stream.set_write_timeout(Some(STALL_TIMEOUT))?;
+    Ok(stream)
+}
+
+/// Tries each address the server name resolves to.
+#[cfg(feature = "ftp")]
+fn dial_server(server: &str) -> std::io::Result<TcpStream> {
+    let mut last = std::io::Error::other("the name has no address");
+    for address in server.to_socket_addrs()? {
+        match dial(address) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last = err,
+        }
+    }
+    Err(last)
+}
+
 #[cfg(feature = "ftp")]
 fn get_ftp(url: &Url, allow_plaintext: bool) -> Result<Bytes, String> {
     use suppaftp::native_tls::TlsConnector;
-    use suppaftp::{NativeTlsConnector, NativeTlsFtpStream};
+    use suppaftp::{FtpError, NativeTlsConnector, NativeTlsFtpStream};
 
     // `address` keeps the brackets of an IPv6 host; the TLS name must not have them.
     let address = url
@@ -115,7 +153,14 @@ fn get_ftp(url: &Url, allow_plaintext: bool) -> Result<Bytes, String> {
     let path = decode(url.path())?;
 
     let connect = || {
-        NativeTlsFtpStream::connect(&server)
+        dial_server(&server)
+            .map_err(FtpError::ConnectionError)
+            .and_then(NativeTlsFtpStream::connect_with_stream)
+            .map(|stream| {
+                stream.passive_stream_builder(|address| {
+                    dial(address).map_err(FtpError::ConnectionError)
+                })
+            })
             .map_err(|err| format!("Failed to connect to FTP server: {}", err))
     };
     let tls = TlsConnector::new().map_err(|err| format!("Failed to set up TLS: {}", err))?;
@@ -148,6 +193,7 @@ mod tests {
     #[cfg(feature = "ftp")]
     use std::sync::{Arc, Mutex};
     use std::thread;
+    use std::time::Instant;
 
     /// Serves one fixed HTTP response and returns the server's URL.
     fn http_server(status: &'static str) -> String {
@@ -369,11 +415,15 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0; 4096];
             let _ = stream.read(&mut request).unwrap();
-            thread::sleep(std::time::Duration::from_secs(3));
+            // Each pause is under the stall timeout; together they are over it.
+            let pause = STALL_TIMEOUT * 2 / 3;
+            thread::sleep(pause);
             let head =
                 format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\nConnection: close\r\n\r\n");
             stream.write_all(head.as_bytes()).unwrap();
-            stream.write_all(&vec![7; SIZE]).unwrap();
+            stream.write_all(&vec![7; SIZE / 2]).unwrap();
+            thread::sleep(pause);
+            stream.write_all(&vec![7; SIZE - SIZE / 2]).unwrap();
         });
         assert_eq!(get(&url).await.unwrap().len(), SIZE);
     }
@@ -398,5 +448,88 @@ mod tests {
         assert!(missing.starts_with("File does not exist"), "{missing}");
         let scheme = get("gopher://example.com/").await.unwrap_err();
         assert_eq!(scheme, "Unsupported scheme: gopher");
+    }
+
+    /// Accepts connections, sends `greeting` to each and then stays silent. It hangs up
+    /// after a while, so that a missing timeout fails a test instead of hanging it.
+    fn silent_server(greeting: &'static [u8]) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                thread::spawn(move || {
+                    stream.write_all(greeting).unwrap();
+                    thread::sleep(STALL_TIMEOUT * 5);
+                });
+            }
+        });
+        port
+    }
+
+    /// Whether the request was given up on before the silent server hung up.
+    fn gave_up(start: Instant) -> bool {
+        start.elapsed() < STALL_TIMEOUT * 4
+    }
+
+    #[tokio::test]
+    async fn a_silent_http_server_is_given_up_on() {
+        let port = silent_server(b"");
+        let start = Instant::now();
+        let err = get(&format!("http://127.0.0.1:{port}/")).await.unwrap_err();
+        assert!(err.starts_with("Request failed"), "{err}");
+        assert!(gave_up(start));
+    }
+
+    #[tokio::test]
+    async fn an_http_reply_that_stalls_is_given_up_on() {
+        let port = silent_server(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf");
+        let start = Instant::now();
+        let err = get(&format!("http://127.0.0.1:{port}/")).await.unwrap_err();
+        assert!(err.starts_with("Failed to read response"), "{err}");
+        assert!(gave_up(start));
+    }
+
+    #[cfg(feature = "ftp")]
+    #[tokio::test]
+    async fn a_silent_ftp_server_is_given_up_on() {
+        let port = silent_server(b"");
+        let start = Instant::now();
+        let err = get(&format!("ftp://127.0.0.1:{port}/f")).await.unwrap_err();
+        assert!(err.starts_with("Failed to connect"), "{err}");
+        assert!(gave_up(start));
+    }
+
+    #[cfg(feature = "ftp")]
+    #[tokio::test]
+    async fn a_silent_ftp_data_connection_is_given_up_on() {
+        let data = silent_server(b"");
+        let control = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = control.local_addr().unwrap().port();
+        thread::spawn(move || {
+            // The first connection is refused TLS; the second is the plaintext retry.
+            for stream in control.incoming() {
+                let mut stream = stream.unwrap();
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                stream.write_all(b"220 ready\r\n").unwrap();
+                while let Some(Ok(line)) = lines.next() {
+                    let reply = match line.split(' ').next().unwrap_or("") {
+                        "AUTH" => "502 no".to_string(),
+                        "USER" => "230 in".to_string(),
+                        "PASV" => {
+                            format!("227 passive (127,0,0,1,{},{})", data / 256, data % 256)
+                        }
+                        "RETR" => "150 sending".to_string(),
+                        _ => "200 ok".to_string(),
+                    };
+                    stream.write_all(format!("{reply}\r\n").as_bytes()).unwrap();
+                }
+            }
+        });
+        let url = format!("ftp://u:p@127.0.0.1:{port}/f");
+        let start = Instant::now();
+        let err = get_allowing_plaintext_ftp(&url).await.unwrap_err();
+        assert!(err.starts_with("Error retrieving file"), "{err}");
+        assert!(gave_up(start));
     }
 }
