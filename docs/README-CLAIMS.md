@@ -10,5 +10,16 @@ Untested:
 
 - A successful download over TLS: the loopback server has no certificate the system trusts, and `getit` takes no custom one.
 
-Known-bad check (behaviour broken, test fails): default FTP port, TLS-handshake refusal and plaintext fallback, slow big reply.
-The other tests were not checked that way.
+## Known-bad check of the new tests
+
+One hand break at a time (not cargo-mutants): did the named test fail?
+
+| Test | Failed | Break |
+| --- | --- | --- |
+| `http_redirects_are_followed` | yes | no redirects |
+| `get_outside_a_tokio_runtime_panics` | yes | file read on the async thread |
+| `the_plaintext_variant_reads_other_sources_like_get` | yes | plaintext variant reads another source |
+| `ftp_needs_the_ftp_feature` | yes | other unsupported-scheme text (no ftp) |
+| `ftp_failed_tls_handshake_is_refused_unless_plaintext_is_allowed` | yes | plaintext variant reads another source |
+| `ftp_port_defaults_to_21` | yes | default port 2121 |
+| `a_slow_big_http_reply_is_read_whole` | yes | 1 s HTTP timeout |
