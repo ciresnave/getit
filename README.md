@@ -32,6 +32,9 @@ and `getit` sets no timeout or size limit of its own (wrap the call in
 | `http://...`, `https://...` | A web request. A 4xx or 5xx status is an error. |
 | `ftp://user:password@host:port/file` | An FTP download; the connection must upgrade to TLS (needs the `ftp` feature) |
 
+No test covers a successful download over TLS: `getit` trusts only the system's
+certificates and takes no other, so a local test server cannot be trusted.
+
 Any other URL scheme is an error. In FTP URLs, write special characters in the user
 name, password and path percent-encoded (`@` is `%40`); line breaks are refused. The
 port defaults to 21. `ftps://` is treated the same as `ftp://`: the connection starts
