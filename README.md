@@ -1,60 +1,61 @@
 # GetIt! :truck:
 
-GetIt is an easy-to-use resource getter. It is designed to be extremely minimal to the point that a simple example is all you need to learn it completely. To understand what it can do, below are a few examples of it's use.
-
-First, add it to your `Cargo.toml`:
+Get the contents of a local file or a URL with one call.
 
 ```toml
 [dependencies]
-    getit = "0.1"
+getit = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-## Examples
-
-Get a file from your computer:
-
-```rust
-let response = getit::get("file:///home/user/file.txt").unwrap();
-println!("{}", response);
+```rust,no_run
+#[tokio::main]
+async fn main() -> Result<(), String> {
+    let bytes = getit::get("https://www.example.com").await?;
+    println!("{}", String::from_utf8_lossy(&bytes));
+    Ok(())
+}
 ```
 
-or, even simpler because the default scheme is file:
+`get(source)` returns `Result<bytes::Bytes, String>`. It must run inside a Tokio runtime.
+Relative paths are resolved against the current directory, HTTP redirects are followed,
+and there is no timeout or size limit.
 
-```rust
-let response = getit::get("home/user/file.txt").unwrap();
-println!("{}", response);
+## What you can pass
+
+| Source | Meaning |
+| --- | --- |
+| `notes.txt`, `dir/file`, `/etc/hosts`, `C:\\dir\\file` | A local file path |
+| `file:///home/user/file.txt` | A local file URL |
+| `http://...`, `https://...` | A web request. A 4xx or 5xx status is an error. |
+| `ftp://user:password@host:port/file` | An FTP download over TLS (needs the `ftp` feature) |
+
+Any other URL scheme is an error. In FTP URLs, write special characters in the user
+name, password and path percent-encoded (`@` is `%40`); line breaks are refused. The
+port defaults to 21. `ftps://` is treated the same as `ftp://`: the connection starts
+in the clear and is upgraded with `AUTH TLS` before the login. For an anonymous login,
+write it out: `ftp://anonymous:guest@host/file`.
+
+## FTP servers without TLS
+
+`get` refuses a server that will not upgrade to TLS, before sending the user name or
+password. If you accept that they and the file may travel **unencrypted**, say so.
+`get_allowing_plaintext_ftp` still tries TLS first, but carries on in plaintext if the
+upgrade fails for any reason, **including a bad certificate**. Other sources behave as
+they do with `get`.
+
+```rust,no_run
+# #[cfg(feature = "ftp")]
+# async fn run() -> Result<(), String> {
+let bytes = getit::get_allowing_plaintext_ftp("ftp://user:password@host/file.txt").await?;
+# Ok(())
+# }
 ```
 
-Get a web page via HTTP:
+The `ftp` feature is on by default.
 
-```rust
-let response = getit::get("http://www.example.com").unwrap();
-println!("{}", response);
-```
+## Non-goals
 
-Get a web page via HTTPS:
-
-```rust
-let response = getit::get("https://www.example.com").unwrap();
-println!("{}", response);
-```
-
-Get remote file via FTP:
-
-```rust
-let response = getit::get("ftp://user:pass@host/file.txt").unwrap();
-println!("{}", response);
-```
-
-- While GetIt will attempt to establish an FTPS connection, it will fall back to bare FTP if the server does not support FTPS.
-- Requires `ftp` feature - enabled by default
-
-## Why GetIt?
-
-GetIt is designed to be a simple and lightweight resource getter that can handle a variety of protocols, including file, HTTP, HTTPS, and FTP. It is intended to be easy to use and understand, with a minimal API that provides just the essential functionality.
-
-It started as a personal project to load a configuration file either locally or from a remote server, but the author recognized that it could be useful to others as well. The goal is to provide a tool that is easy to integrate into other projects, without the overhead or mental load of a full-featured library.
-
-## Non-Goals
-
-GetIt is designed to be as simple as possible. It is not intended to be a full-featured HTTP client library. If you need a full-featured HTTP client library, check out [ureq](https://github.com/algesten/ureq) or [reqwest](https://github.com/seanmonstar/reqwest). Similarly, if you need a full-featured FTP client, go find that! This is not that. This is just a simple resource getter. Nothing more.
+GetIt is not a full HTTP or FTP client. For that, see
+[reqwest](https://github.com/seanmonstar/reqwest), [ureq](https://github.com/algesten/ureq)
+or [suppaftp](https://github.com/veeso/suppaftp).

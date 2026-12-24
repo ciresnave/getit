@@ -280,6 +280,7 @@ name = "getit"
 version = "0.2.0"
 dependencies = [
  "bytes",
+ "percent-encoding",
  "reqwest",
  "suppaftp",
  "tokio",
