@@ -17,7 +17,7 @@ async fn main() -> Result<(), String> {
 }
 ```
 
-`get(source)` returns `Result<bytes::Bytes, String>` (to name the type, add
+`get(source: &str)` returns `Result<bytes::Bytes, String>` (to name the type, add
 `bytes = "1"`). It must run inside a Tokio runtime.
 Relative paths are resolved against the current directory, HTTP redirects are followed,
 and there is no timeout or size limit.
@@ -26,7 +26,7 @@ and there is no timeout or size limit.
 
 | Source | Meaning |
 | --- | --- |
-| `notes.txt`, `dir/file`, `/etc/hosts`, `C:\\dir\\file` | A local file path |
+| `notes.txt`, `dir/file`, `/etc/hosts`, `C:\dir\file` | A local file path |
 | `file:///home/user/file.txt` | A local file URL |
 | `http://...`, `https://...` | A web request. A 4xx or 5xx status is an error. |
 | `ftp://user:password@host:port/file` | An FTP download over TLS (needs the `ftp` feature) |
@@ -41,7 +41,8 @@ write it out: `ftp://anonymous:guest@host/file`.
 
 `get` refuses a server that will not upgrade to TLS, before sending the user name or
 password. If you accept that they and the file may travel **unencrypted**, say so.
-`get_allowing_plaintext_ftp` still tries TLS first, but carries on in plaintext if the
+`get_allowing_plaintext_ftp(source: &str)` returns the same type and exists only with the
+`ftp` feature. It still tries TLS first, but carries on in plaintext if the
 upgrade fails for any reason, **including a bad certificate**. Other sources behave as
 they do with `get`.
 
