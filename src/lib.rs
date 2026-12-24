@@ -247,6 +247,10 @@ mod tests {
         let bytes = get_allowing_plaintext_ftp(&url).await.unwrap();
         assert_eq!(&bytes[..], b"hello over ftp");
         let commands = commands.lock().unwrap();
+        assert!(
+            commands.iter().any(|c| c.starts_with("AUTH")),
+            "{commands:?}"
+        );
         for expected in ["USER a@b", "PASS p#w", "RETR /pub/a file"] {
             assert!(commands.iter().any(|c| c == expected), "{commands:?}");
         }
@@ -269,6 +273,49 @@ mod tests {
         let url = format!("ftp://u:wrong@localhost:{port}/f");
         let err = get_allowing_plaintext_ftp(&url).await.unwrap_err();
         assert!(err.starts_with("Failed to log in"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn http_redirects_are_followed() {
+        let target = http_server("200 OK");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        assert_eq!(&get(&url).await.unwrap()[..], b"body");
+    }
+
+    #[test]
+    fn get_outside_a_tokio_runtime_panics() {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut future = Box::pin(get("Cargo.toml"));
+        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::future::Future::poll(future.as_mut(), &mut context).is_ready()
+        }));
+        assert!(polled.is_err());
+    }
+
+    #[cfg(feature = "ftp")]
+    #[tokio::test]
+    async fn the_plaintext_variant_reads_other_sources_like_get() {
+        assert_eq!(
+            get_allowing_plaintext_ftp("Cargo.toml").await,
+            get("Cargo.toml").await
+        );
+    }
+
+    #[cfg(not(feature = "ftp"))]
+    #[tokio::test]
+    async fn ftp_needs_the_ftp_feature() {
+        let err = get("ftp://u:p@localhost/f").await.unwrap_err();
+        assert_eq!(err, "Unsupported scheme: ftp");
     }
 
     #[tokio::test]
