@@ -4,17 +4,17 @@
     description   = "An easy to use file getter for local and remote files"
     documentation = "https://github.com/ciresnave/getit"
     edition       = "2021"
-    homepage      = "https://github.com/ciresnave/getit"
     keywords      = ["file", "ftp"]
     license       = "MIT"
     name          = "getit"
     rust-version  = "1.88"
     readme        = "README.md"
     repository    = "https://github.com/ciresnave/getit"
-    version       = "0.2.0"
+    version       = "0.3.0"
 
 [dependencies]
     bytes    = "1.12.2"
+    percent-encoding = { version = "2.3.2", optional = true }
     reqwest  = "0.13.5"
     suppaftp = { version = "13.1.0", features = ["native-tls"], optional = true }
     tokio    = { version = "1.55.0", features = ["full", "tracing"] }
@@ -22,4 +22,4 @@
 
 [features]
     default = ["ftp"]
-    ftp     = ["dep:suppaftp"]
+    ftp     = ["dep:percent-encoding", "dep:suppaftp"]

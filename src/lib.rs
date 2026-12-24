@@ -1,144 +1,191 @@
+//! Get the contents of a local file, or of an `http`, `https`, `ftp` or `ftps` URL.
+//!
+//! See [`get`].
+
 use bytes::Bytes;
-use std::fs;
-use std::io::prelude::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use url::Url;
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
+/// Gets the contents of a file path or a `file`, `http`, `https`, `ftp` or `ftps` URL.
+///
+/// Anything that does not parse as a URL, and anything whose scheme is a single letter
+/// (a Windows drive, as in `C:\\dir\\file`), is read as a file path.
+///
+/// An HTTP error status (4xx or 5xx) is an error. FTP connections must upgrade to TLS;
+/// see [`get_allowing_plaintext_ftp`] for servers that cannot.
 pub async fn get(url_str: &str) -> Result<Bytes, String> {
-    if let Ok(url) = Url::parse(url_str) {
-        match url.scheme() {
-            "http" | "https" => get_http(url_str).await,
+    dispatch(url_str, false).await
+}
+
+/// Like [`get`], but if an FTP server does not accept a TLS upgrade, reconnects and
+/// sends the user name, password and file **unencrypted**.
+#[cfg(feature = "ftp")]
+pub async fn get_allowing_plaintext_ftp(url_str: &str) -> Result<Bytes, String> {
+    dispatch(url_str, true).await
+}
+
+async fn dispatch(url_str: &str, allow_plaintext: bool) -> Result<Bytes, String> {
+    #[cfg(not(feature = "ftp"))]
+    let _ = allow_plaintext;
+
+    match Url::parse(url_str) {
+        Ok(url) if url.scheme().len() > 1 => match url.scheme() {
+            "http" | "https" => get_http(url).await,
             #[cfg(feature = "ftp")]
-            "ftp" | "ftps" => get_ftp(url_str).await,
+            "ftp" | "ftps" => blocking(move || get_ftp(&url, allow_plaintext)).await,
             "file" => match url.to_file_path() {
-                Ok(path) => get_file(&path).await,
+                Ok(path) => get_file(path).await,
                 Err(()) => Err(format!("Not a local file URL: {}", url.path())),
             },
             _ => Err(format!("Unsupported scheme: {}", url.scheme())),
+        },
+        _ => get_file(Path::new(url_str).to_path_buf()).await,
+    }
+}
+
+/// Runs blocking I/O off the async worker threads.
+async fn blocking<F>(f: F) -> Result<Bytes, String>
+where
+    F: FnOnce() -> Result<Bytes, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|err| format!("Background task failed: {}", err))?
+}
+
+async fn get_file(path: PathBuf) -> Result<Bytes, String> {
+    blocking(move || {
+        if !path.exists() {
+            return Err(format!("File does not exist: {}", path.display()));
         }
-    } else {
-        get_file(Path::new(url_str)).await
-    }
+        std::fs::read(&path)
+            .map(Bytes::from)
+            .map_err(|err| format!("Failed to read file: {}", err))
+    })
+    .await
 }
 
-async fn get_file(path: &Path) -> Result<Bytes, String> {
-    if !path.exists() {
-        return Err(format!("File does not exist: {}", path.display()));
-    }
-    let mut file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) => return Err(format!("Failed to open file: {}", err)),
-    };
-
-    let mut contents = Vec::new();
-    match file.read_to_end(&mut contents) {
-        Ok(_) => Ok(Bytes::copy_from_slice(&contents)),
-        Err(err) => Err(format!("Failed to read file: {}", err)),
-    }
-}
-
-async fn get_http(url: &str) -> Result<Bytes, String> {
-    let response = match reqwest::get(url).await {
-        Ok(response) => response,
-        Err(err) => return Err(format!("Request failed: {}", err)),
-    };
+async fn get_http(url: Url) -> Result<Bytes, String> {
+    let response = reqwest::get(url)
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|err| format!("Request failed: {}", err))?;
     response
         .bytes()
         .await
         .map_err(|err| format!("Failed to read response: {}", err))
 }
 
+/// Percent-decodes part of an FTP URL. A line break would end the FTP command early
+/// and start another one, so it is refused.
 #[cfg(feature = "ftp")]
-async fn get_ftp(url: &str) -> Result<Bytes, String> {
-    let url_parts = Url::parse(url).map_err(|err| format!("Invalid URL: {}", err))?;
-    let path = &url_parts.path();
+fn decode(part: &str) -> Result<String, String> {
+    let decoded = percent_encoding::percent_decode_str(part)
+        .decode_utf8()
+        .map_err(|err| format!("Invalid FTP URL: {}", err))?;
+    if decoded.contains(['\r', '\n']) {
+        return Err("Invalid FTP URL: line break".to_string());
+    }
+    Ok(decoded.into_owned())
+}
 
+#[cfg(feature = "ftp")]
+fn get_ftp(url: &Url, allow_plaintext: bool) -> Result<Bytes, String> {
     use suppaftp::native_tls::TlsConnector;
     use suppaftp::{NativeTlsConnector, NativeTlsFtpStream};
 
-    if url_parts.host().is_none() {
-        return Err("Invalid FTP URL: missing host".to_string());
-    }
-    let host;
-    if let url::Host::Domain(inner_host) = url_parts.host().unwrap() {
-        host = inner_host;
-    } else {
-        return Err("Invalid FTP URL: missing host".to_string());
-    }
+    // `address` keeps the brackets of an IPv6 host; the TLS name must not have them.
+    let address = url
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| "Invalid FTP URL: missing host".to_string())?;
+    let name = address.trim_start_matches('[').trim_end_matches(']');
+    let server = format!("{}:{}", address, url.port().unwrap_or(21));
+    let user = decode(url.username())?;
+    let password = decode(url.password().unwrap_or(""))?;
+    let path = decode(url.path())?;
 
-    let port;
-    if let Some(port_result) = url_parts.port() {
-        port = port_result;
-    } else {
-        port = 21;
-    }
-
-    let ftp_stream = NativeTlsFtpStream::connect(format!("{}:{}", host, port))
-        .map_err(|err| format!("Failed to connect to FTP server: {}", err))?;
-
-    let tls_connector = NativeTlsConnector::from(TlsConnector::new().unwrap());
-
-    let secured_ftp_stream = ftp_stream.into_secure(tls_connector, host);
-    let mut ftp_stream = match secured_ftp_stream {
-        Ok(secured_ftp_stream) => secured_ftp_stream,
-        Err(err) => {
-            println!("Failed to secure FTP connection: {}", err);
-            println!("Attempting unsecured connection...");
-            NativeTlsFtpStream::connect(format!("{}:{}", host, port))
-                .map_err(|err| format!("Failed to connect to FTP server: {}", err))?
-        }
+    let connect = || {
+        NativeTlsFtpStream::connect(&server)
+            .map_err(|err| format!("Failed to connect to FTP server: {}", err))
+    };
+    let tls = TlsConnector::new().map_err(|err| format!("Failed to set up TLS: {}", err))?;
+    let mut ftp_stream = match connect()?.into_secure(NativeTlsConnector::from(tls), name) {
+        Ok(secured) => secured,
+        Err(_) if allow_plaintext => connect()?,
+        Err(err) => return Err(format!("Failed to secure FTP connection: {}", err)),
     };
 
-    let _ = ftp_stream.login(url_parts.username(), url_parts.password().unwrap_or(""));
+    ftp_stream
+        .login(user.as_str(), password.as_str())
+        .map_err(|err| format!("Failed to log in: {}", err))?;
 
     let data = ftp_stream
-        .retr_as_buffer(path)
+        .retr_as_buffer(&path)
         .map_err(|err| format!("Error retrieving file: {}", err))?;
 
-    if ftp_stream.quit().is_err() {
-        Err("Failed to close FTP connection".to_string())
-    } else {
-        Ok(Bytes::from(data.into_inner()))
-    }
+    // The file is already here; a server that fails to say goodbye does not lose it.
+    let _ = ftp_stream.quit();
+    Ok(Bytes::from(data.into_inner()))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::env;
-
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
+    #[cfg(feature = "ftp")]
+    use std::io::{BufRead, BufReader};
+    use std::io::{Read, Write};
     use std::net::TcpListener;
+    #[cfg(feature = "ftp")]
+    use std::sync::{Arc, Mutex};
     use std::thread;
 
+    /// Serves one fixed HTTP response and returns the server's URL.
+    fn http_server(status: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            let reply =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody");
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        url
+    }
+
     #[tokio::test]
-    async fn get_http_test() {
-        let url = "http://example.com";
-        println!("url: {}", url);
-        let result = get(url).await;
-        match result {
-            Ok(bytes) => assert!(!bytes.is_empty()),
-            Err(err) => panic!("Error: {}", err),
+    async fn http_returns_the_body() {
+        let url = http_server("200 OK");
+        assert_eq!(&get(&url).await.unwrap()[..], b"body");
+    }
+
+    #[tokio::test]
+    async fn http_error_status_is_an_error() {
+        for status in ["404 Not Found", "500 Internal Server Error"] {
+            let url = http_server(status);
+            assert!(get(&url).await.unwrap_err().contains(&status[..3]));
         }
     }
 
     #[tokio::test]
     async fn get_https_test() {
-        let url = "https://example.com";
-        println!("url: {}", url);
-        let result = get(url).await;
-        match result {
-            Ok(bytes) => assert!(!bytes.is_empty()),
-            Err(err) => panic!("Error: {}", err),
-        }
+        assert!(!get("https://example.com").await.unwrap().is_empty());
     }
 
-    /// A local FTP server good for one download. It refuses `AUTH TLS`, so the
-    /// client reconnects without TLS, then logs in and retrieves over passive mode.
+    /// A local FTP server with no TLS support. Returns its port and the command
+    /// lines it receives.
     #[cfg(feature = "ftp")]
-    fn mock_ftp_server(body: &'static [u8]) -> u16 {
+    fn mock_ftp_server(body: &'static [u8]) -> (u16, Arc<Mutex<Vec<String>>>) {
         let control = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = control.local_addr().unwrap().port();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&commands);
         thread::spawn(move || {
             for stream in control.incoming() {
                 let mut stream = stream.unwrap();
@@ -146,9 +193,11 @@ mod tests {
                 stream.write_all(b"220 ready\r\n").unwrap();
                 let mut data = None;
                 while let Some(Ok(line)) = lines.next() {
+                    seen.lock().unwrap().push(line.clone());
                     let reply = match line.split(' ').next().unwrap_or("") {
                         "AUTH" => "502 no TLS here".to_string(),
                         "USER" => "331 password please".to_string(),
+                        "PASS" if line.ends_with("wrong") => "530 no".to_string(),
                         "PASS" => "230 logged in".to_string(),
                         "PASV" => {
                             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -170,37 +219,77 @@ mod tests {
                 }
             }
         });
-        port
+        (port, commands)
     }
 
     #[cfg(feature = "ftp")]
     #[tokio::test]
-    async fn get_ftp_test() {
-        let port = mock_ftp_server(b"hello over ftp");
-        let url = format!("ftp://anonymous:guest@localhost:{port}/pub/index.html");
-        let result = get(&url).await;
-        match result {
-            Ok(bytes) => assert_eq!(&bytes[..], b"hello over ftp"),
-            Err(err) => panic!("Error: {}", err),
+    async fn ftp_without_tls_is_refused_before_the_password_is_sent() {
+        let (port, commands) = mock_ftp_server(b"secret");
+        for scheme in ["ftp", "ftps"] {
+            let err = get(&format!("{scheme}://me:hunter2@localhost:{port}/f"))
+                .await
+                .unwrap_err();
+            assert!(err.starts_with("Failed to secure FTP connection"), "{err}");
         }
+        let commands = commands.lock().unwrap();
+        assert!(commands.iter().any(|c| c.starts_with("AUTH")));
+        assert!(!commands
+            .iter()
+            .any(|c| c.starts_with("USER") || c.starts_with("PASS")));
+    }
+
+    #[cfg(feature = "ftp")]
+    #[tokio::test]
+    async fn ftp_plaintext_is_opt_in_and_parts_are_percent_decoded() {
+        let (port, commands) = mock_ftp_server(b"hello over ftp");
+        let url = format!("ftp://a%40b:p%23w@127.0.0.1:{port}/pub/a%20file");
+        let bytes = get_allowing_plaintext_ftp(&url).await.unwrap();
+        assert_eq!(&bytes[..], b"hello over ftp");
+        let commands = commands.lock().unwrap();
+        for expected in ["USER a@b", "PASS p#w", "RETR /pub/a file"] {
+            assert!(commands.iter().any(|c| c == expected), "{commands:?}");
+        }
+    }
+
+    #[cfg(feature = "ftp")]
+    #[tokio::test]
+    async fn ftp_line_break_in_a_url_is_refused() {
+        let (port, commands) = mock_ftp_server(b"x");
+        let url = format!("ftp://u:p@localhost:{port}/a%0D%0ADELE%20b");
+        let err = get_allowing_plaintext_ftp(&url).await.unwrap_err();
+        assert_eq!(err, "Invalid FTP URL: line break");
+        assert!(commands.lock().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "ftp")]
+    #[tokio::test]
+    async fn ftp_failed_login_is_an_error() {
+        let (port, _) = mock_ftp_server(b"x");
+        let url = format!("ftp://u:wrong@localhost:{port}/f");
+        let err = get_allowing_plaintext_ftp(&url).await.unwrap_err();
+        assert!(err.starts_with("Failed to log in"), "{err}");
     }
 
     #[tokio::test]
     async fn get_file_test() {
-        let result = get("Cargo.toml").await;
-        if result.is_err() {
-            panic!("Error: {}", result.err().unwrap());
-        }
+        let bytes = get("Cargo.toml").await.unwrap();
+        assert_eq!(&bytes[..], std::fs::read("Cargo.toml").unwrap());
     }
 
     #[tokio::test]
-    async fn get_file_url_test() {
-        let current_directory = env::current_dir().unwrap();
-        let path = current_directory.join("Cargo.toml");
-        let url = Url::from_file_path(path.as_path()).unwrap();
-        let result = get(url.as_ref()).await;
-        if result.is_err() {
-            panic!("Error: {}", result.err().unwrap());
-        }
+    async fn absolute_path_and_file_url_are_read() {
+        let path = std::env::current_dir().unwrap().join("Cargo.toml");
+        let url = Url::from_file_path(&path).unwrap();
+        let by_path = get(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(by_path, get(url.as_ref()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn missing_file_and_unknown_scheme_are_errors() {
+        let missing = get("no/such/file").await.unwrap_err();
+        assert!(missing.starts_with("File does not exist"), "{missing}");
+        let scheme = get("gopher://example.com/").await.unwrap_err();
+        assert_eq!(scheme, "Unsupported scheme: gopher");
     }
 }

@@ -277,9 +277,10 @@ dependencies = [
 
 [[package]]
 name = "getit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
+ "percent-encoding",
  "reqwest",
  "suppaftp",
  "tokio",
