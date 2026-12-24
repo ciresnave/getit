@@ -17,7 +17,8 @@ async fn main() -> Result<(), String> {
 }
 ```
 
-`get(source)` returns `Result<bytes::Bytes, String>`. It must run inside a Tokio runtime.
+`get(source)` returns `Result<bytes::Bytes, String>` (to name the type, add
+`bytes = "1"`). It must run inside a Tokio runtime.
 Relative paths are resolved against the current directory, HTTP redirects are followed,
 and there is no timeout or size limit.
 
@@ -52,7 +53,8 @@ let bytes = getit::get_allowing_plaintext_ftp("ftp://user:password@host/file.txt
 # }
 ```
 
-The `ftp` feature is on by default.
+The `ftp` feature is on by default; turn it off with
+`getit = { version = "0.3", default-features = false }`.
 
 ## Non-goals
 
