@@ -10,7 +10,7 @@ Audit of 2026-12-24: each run-time sentence in `README.md` needs a test that fai
 Untested:
 
 - The limit on connecting: every stall test accepts the connection first, so removing a connect timeout passes the tests.
-- A successful download over TLS: the loopback server has no certificate the system trusts, and `getit` takes no custom one.
+- Trust in the system's certificates: `https_returns_the_body` downloads over TLS from a local server, but trusts its certificate through a test-only hook.
 
 ## Known-bad check of the new tests
 

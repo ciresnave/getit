@@ -20,6 +20,10 @@
     tokio    = { version = "1.55.0", features = ["full", "tracing"] }
     url      = "2.5.9"
 
+[dev-dependencies]
+    rcgen        = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto"] }
+    tokio-rustls = "0.26.6"
+
 [features]
     default = ["ftp"]
     ftp     = ["dep:percent-encoding", "dep:suppaftp"]
