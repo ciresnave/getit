@@ -27,3 +27,7 @@ One hand break at a time (not cargo-mutants): did the named test fail?
 | `a_silent_http_server_is_given_up_on` | yes | no HTTP read timeout |
 | `an_http_reply_that_stalls_is_given_up_on` | yes | no HTTP read timeout |
 | `a_silent_ftp_server_is_given_up_on` | yes | no FTP read timeout |
+| `a_silent_ftp_data_connection_is_given_up_on` | yes | no FTP data-connection read timeout |
+
+The first run of the last break never ended: the fake server did not hang up, so the test waited about two hours.
+A hang is not a detection. The server now hangs up after five timeouts (`59d34b0`), and the test fails by name at that commit.
