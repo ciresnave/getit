@@ -21,7 +21,8 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 3
 /// Anything that does not parse as a URL, and anything whose scheme is a single letter
 /// (a Windows drive, as in `C:\\dir\\file`), is read as a file path.
 ///
-/// Connecting, and each wait for the server to send more, is given up after 30 seconds.
+/// Each wait for the server to send more is given up after 30 seconds. So is each attempt to
+/// connect to one of its addresses; looking up the name has no limit.
 /// The whole transfer has no time limit.
 ///
 /// An HTTP error status (4xx or 5xx) is an error. FTP connections must upgrade to TLS;

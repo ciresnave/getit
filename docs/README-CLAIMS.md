@@ -5,10 +5,11 @@ Audit of 2026-12-24: each run-time sentence in `README.md` needs a test that fai
 - Claims audited: 22; 10 had no test.
 - Sentences removed or folded away as unpinnable: 0.
 - Claims now: 22; tested 21; untested 1.
-- After ROADMAP row 2 (stall timeouts): 24 claims; tested 23; untested 1.
+- After ROADMAP row 2 (stall timeouts): 25 claims (the connect limit counted on its own); tested 23; untested 2.
 
 Untested:
 
+- The limit on connecting: every stall test accepts the connection first, so removing a connect timeout passes the tests.
 - A successful download over TLS: the loopback server has no certificate the system trusts, and `getit` takes no custom one.
 
 ## Known-bad check of the new tests
