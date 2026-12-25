@@ -515,6 +515,9 @@ mod tests {
             // The first connection is refused TLS; the second is the plaintext retry.
             for stream in control.incoming() {
                 let mut stream = stream.unwrap();
+                // Hang up in the end, so that a client with no timeout fails the test
+                // instead of waiting for ever.
+                stream.set_read_timeout(Some(STALL_TIMEOUT * 5)).unwrap();
                 let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
                 stream.write_all(b"220 ready\r\n").unwrap();
                 while let Some(Ok(line)) = lines.next() {
