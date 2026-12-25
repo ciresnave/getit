@@ -459,6 +459,11 @@ mod tests {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 thread::spawn(move || {
+                    // An HTTP client treats a reply that arrives before its request as an
+                    // error, so read the request first. An FTP server speaks first.
+                    if greeting.starts_with(b"HTTP") {
+                        let _ = std::io::Read::read(&mut stream, &mut [0; 1024]);
+                    }
                     stream.write_all(greeting).unwrap();
                     thread::sleep(STALL_TIMEOUT * 5);
                 });
