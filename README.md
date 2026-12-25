@@ -17,18 +17,25 @@ async fn main() -> Result<(), String> {
 }
 ```
 
-`get(source)` returns `Result<bytes::Bytes, String>`. It must run inside a Tokio runtime.
+`get(source: &str)` returns `Result<bytes::Bytes, String>` (to name the type, add
+`bytes = "1"`). It must run inside a Tokio runtime.
 Relative paths are resolved against the current directory, HTTP redirects are followed,
-and there is no timeout or size limit.
+and a server that sends nothing for 30 seconds is an error. Connecting is limited to 30 seconds for
+each address tried; looking up the server name has no limit.
+There is no limit on the size of a file or on the time a whole transfer takes (wrap the call
+in `tokio::time::timeout` if you need one).
 
 ## What you can pass
 
 | Source | Meaning |
 | --- | --- |
-| `notes.txt`, `dir/file`, `/etc/hosts`, `C:\\dir\\file` | A local file path |
+| `notes.txt`, `dir/file`, `/etc/hosts`, `C:\dir\file` | A local file path |
 | `file:///home/user/file.txt` | A local file URL |
 | `http://...`, `https://...` | A web request. A 4xx or 5xx status is an error. |
-| `ftp://user:password@host:port/file` | An FTP download over TLS (needs the `ftp` feature) |
+| `ftp://user:password@host:port/file` | An FTP download; the connection must upgrade to TLS (needs the `ftp` feature) |
+
+No test covers a successful download over TLS: `getit` trusts only the system's
+certificates and takes no other, so a local test server cannot be trusted.
 
 Any other URL scheme is an error. In FTP URLs, write special characters in the user
 name, password and path percent-encoded (`@` is `%40`); line breaks are refused. The
@@ -40,8 +47,9 @@ write it out: `ftp://anonymous:guest@host/file`.
 
 `get` refuses a server that will not upgrade to TLS, before sending the user name or
 password. If you accept that they and the file may travel **unencrypted**, say so.
-`get_allowing_plaintext_ftp` still tries TLS first, but carries on in plaintext if the
-upgrade fails for any reason, **including a bad certificate**. Other sources behave as
+`get_allowing_plaintext_ftp(source: &str)` returns the same type and exists only with the
+`ftp` feature. It still tries TLS first, but carries on in plaintext if the
+upgrade fails for any reason, **including a failed TLS handshake, which is what a bad certificate causes**. Other sources behave as
 they do with `get`.
 
 ```rust,no_run
@@ -52,7 +60,8 @@ let bytes = getit::get_allowing_plaintext_ftp("ftp://user:password@host/file.txt
 # }
 ```
 
-The `ftp` feature is on by default.
+The `ftp` feature is on by default; turn it off with
+`getit = { version = "0.3", default-features = false }`.
 
 ## Non-goals
 
