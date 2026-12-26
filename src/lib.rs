@@ -80,9 +80,16 @@ async fn get_file(path: PathBuf) -> Result<Bytes, String> {
 }
 
 async fn get_http(url: Url) -> Result<Bytes, String> {
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .connect_timeout(STALL_TIMEOUT)
-        .read_timeout(STALL_TIMEOUT)
+        .read_timeout(STALL_TIMEOUT);
+    // The test's HTTPS server has a certificate that only the test knows.
+    #[cfg(test)]
+    let builder = match tests::TEST_ROOT.get() {
+        Some(der) => builder.tls_certs_only([reqwest::Certificate::from_der(der).unwrap()]),
+        None => builder,
+    };
+    let client = builder
         .build()
         .map_err(|err| format!("Request failed: {}", err))?;
     let response = client
@@ -196,6 +203,8 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
+    pub(super) static TEST_ROOT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
     /// Serves one fixed HTTP response and returns the server's URL.
     fn http_server(status: &'static str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -226,8 +235,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_https_test() {
-        assert!(!get("https://example.com").await.unwrap().is_empty());
+    async fn https_returns_the_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::{rustls, TlsAcceptor};
+
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        TEST_ROOT.set(made.cert.der().to_vec()).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![made.cert.der().clone()], key.into())
+            .unwrap();
+        let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(socket).await.unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody";
+            stream.write_all(reply).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        let bytes = get(&format!("https://localhost:{port}/")).await.unwrap();
+        assert_eq!(&bytes[..], b"body");
     }
 
     /// A local FTP server with no TLS support. Returns its port and the command

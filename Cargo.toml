@@ -10,7 +10,7 @@
     rust-version  = "1.88"
     readme        = "README.md"
     repository    = "https://github.com/ciresnave/getit"
-    version       = "0.3.1"
+    version       = "0.3.2"
 
 [dependencies]
     bytes    = "1.12.2"
@@ -19,6 +19,10 @@
     suppaftp = { version = "13.1.0", features = ["native-tls"], optional = true }
     tokio    = { version = "1.55.0", features = ["full", "tracing"] }
     url      = "2.5.9"
+
+[dev-dependencies]
+    rcgen        = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto"] }
+    tokio-rustls = "0.26.6"
 
 [features]
     default = ["ftp"]
