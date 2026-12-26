@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "getit"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bytes",
  "percent-encoding",
