@@ -53,6 +53,7 @@ async fn dispatch(url_str: &str, allow_plaintext: bool) -> Result<Bytes, String>
             },
             _ => Err(format!("Unsupported scheme: {}", url.scheme())),
         },
+        Err(err) if url_str.contains("://") => Err(format!("Invalid URL: {}", err)),
         _ => get_file(Path::new(url_str).to_path_buf()).await,
     }
 }
@@ -371,6 +372,15 @@ mod tests {
         let url = format!("ftp://u:wrong@localhost:{port}/f");
         let err = get_allowing_plaintext_ftp(&url).await.unwrap_err();
         assert!(err.starts_with("Failed to log in"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_url_that_does_not_parse_is_not_repeated() {
+        let err = get("ftp://user:hunter2-fake@127.0.0.1:99999/f")
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("Invalid URL"), "{err}");
+        assert!(!err.contains("hunter2-fake"), "{err}");
     }
 
     #[tokio::test]
