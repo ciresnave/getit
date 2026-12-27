@@ -18,8 +18,9 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 3
 
 /// Gets the contents of a file path or a `file`, `http`, `https`, `ftp` or `ftps` URL.
 ///
-/// Anything that does not parse as a URL, and anything whose scheme is a single letter
-/// (a Windows drive, as in `C:\\dir\\file`), is read as a file path.
+/// Anything that does not parse as a URL and has no `://` in it, and anything whose scheme is a
+/// single letter (a Windows drive, as in `C:\\dir\\file`), is read as a file path. Other text
+/// that does not parse is an error.
 ///
 /// Each wait for the server to send more is given up after 30 seconds. So is each attempt to
 /// connect to one of its addresses; looking up the name has no limit.
