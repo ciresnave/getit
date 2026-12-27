@@ -34,7 +34,7 @@ in `tokio::time::timeout` if you need one).
 | `http://...`, `https://...` | A web request. A 4xx or 5xx status is an error. |
 | `ftp://user:password@host:port/file` | An FTP download; the connection must upgrade to TLS (needs the `ftp` feature) |
 
-No test covers a successful download over TLS: `getit` trusts only the system's
+No test covers a successful FTP download over TLS: `getit` trusts only the system's
 certificates and takes no other, so a local test server cannot be trusted.
 
 Any other URL scheme is an error. In FTP URLs, write special characters in the user
