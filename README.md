@@ -8,6 +8,9 @@ getit = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
+Needs Rust 1.88 or newer. On Linux, the `ftp` feature (on by default) also needs OpenSSL and its
+development files to build.
+
 ```rust,no_run
 #[tokio::main]
 async fn main() -> Result<(), String> {
@@ -19,6 +22,8 @@ async fn main() -> Result<(), String> {
 
 `get(source: &str)` returns `Result<bytes::Bytes, String>` (to name the type, add
 `bytes = "1"`). It must run inside a Tokio runtime.
+Anything that does not parse as a URL and has no `://` in it, or whose scheme is a single letter
+(a Windows drive), is read as a file path; other text that does not parse is an error. A redirect to anything but `http` or `https` is an error.
 Relative paths are resolved against the current directory, HTTP redirects are followed,
 and a server that sends nothing for 30 seconds is an error. Connecting is limited to 30 seconds for
 each address tried; looking up the server name has no limit.
@@ -32,9 +37,9 @@ in `tokio::time::timeout` if you need one).
 | `notes.txt`, `dir/file`, `/etc/hosts`, `C:\dir\file` | A local file path |
 | `file:///home/user/file.txt` | A local file URL |
 | `http://...`, `https://...` | A web request. A 4xx or 5xx status is an error. |
-| `ftp://user:password@host:port/file` | An FTP download; the connection must upgrade to TLS (needs the `ftp` feature) |
+| `ftp://user:password@host:port/file` | An FTP download; the connection must upgrade to TLS, which then carries the file too (needs the `ftp` feature) |
 
-No test covers a successful download over TLS: `getit` trusts only the system's
+No test covers a successful FTP download over TLS: `getit` trusts only the system's
 certificates and takes no other, so a local test server cannot be trusted.
 
 Any other URL scheme is an error. In FTP URLs, write special characters in the user

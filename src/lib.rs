@@ -16,6 +16,10 @@ struct ReadmeDoctests;
 /// How long a server may send nothing before the request is given up.
 const STALL_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 
+/// How long each attempt to connect to one address may take. The test value is under the
+/// two seconds after which Windows refuses a connection that the listener has no room for.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+
 /// Gets the contents of a file path or a `file`, `http`, `https`, `ftp` or `ftps` URL.
 ///
 /// Anything that does not parse as a URL and has no `://` in it, and anything whose scheme is a
@@ -83,7 +87,7 @@ async fn get_file(path: PathBuf) -> Result<Bytes, String> {
 
 async fn get_http(url: Url) -> Result<Bytes, String> {
     let builder = reqwest::Client::builder()
-        .connect_timeout(STALL_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(STALL_TIMEOUT);
     // The test's HTTPS server has a certificate that only the test knows.
     #[cfg(test)]
@@ -127,7 +131,7 @@ fn server_address(url: &Url, host: &str) -> String {
 /// Connects with a time limit, and limits how long each read and write may wait.
 #[cfg(feature = "ftp")]
 fn dial(address: SocketAddr) -> std::io::Result<TcpStream> {
-    let stream = TcpStream::connect_timeout(&address, STALL_TIMEOUT)?;
+    let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
     stream.set_read_timeout(Some(STALL_TIMEOUT))?;
     stream.set_write_timeout(Some(STALL_TIMEOUT))?;
     Ok(stream)
@@ -385,6 +389,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_one_letter_scheme_is_a_path() {
+        let err = get("z:no-such-file").await.unwrap_err();
+        assert_eq!(err, "File does not exist: z:no-such-file");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_ftp_is_an_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            let reply = "HTTP/1.1 302 Found\r\nLocation: ftp://127.0.0.1:1/f\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        let err = get(&url).await.unwrap_err();
+        assert!(err.starts_with("Request failed"), "{err}");
+    }
+
+    #[tokio::test]
     async fn http_redirects_are_followed() {
         let target = http_server("200 OK");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -524,6 +549,49 @@ mod tests {
         start.elapsed() < STALL_TIMEOUT * 4
     }
 
+    /// A listener that never accepts, with its queue of waiting connections filled, so
+    /// that the next attempt to connect to it gets no answer.
+    fn unanswering_server() -> (TcpListener, Vec<std::net::TcpStream>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut waiting = Vec::new();
+        while let Ok(stream) =
+            std::net::TcpStream::connect_timeout(&address, Duration::from_millis(300))
+        {
+            waiting.push(stream);
+            assert!(waiting.len() < 10_000, "the queue never filled");
+        }
+        (listener, waiting)
+    }
+
+    /// Whether connecting was given up on at the limit: not at once, and before the
+    /// operating system would have given up by itself.
+    fn gave_up_connecting(start: Instant) -> bool {
+        let waited = start.elapsed();
+        waited > CONNECT_TIMEOUT * 9 / 10 && waited < CONNECT_TIMEOUT * 17 / 10
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_http_connection_is_given_up_on() {
+        let (listener, _waiting) = unanswering_server();
+        let port = listener.local_addr().unwrap().port();
+        let start = Instant::now();
+        let err = get(&format!("http://127.0.0.1:{port}/")).await.unwrap_err();
+        assert!(err.starts_with("Request failed"), "{err}");
+        assert!(gave_up_connecting(start), "{:?}", start.elapsed());
+    }
+
+    #[cfg(feature = "ftp")]
+    #[tokio::test]
+    async fn an_unanswered_ftp_connection_is_given_up_on() {
+        let (listener, _waiting) = unanswering_server();
+        let port = listener.local_addr().unwrap().port();
+        let start = Instant::now();
+        let err = get(&format!("ftp://127.0.0.1:{port}/f")).await.unwrap_err();
+        assert!(err.starts_with("Failed to connect"), "{err}");
+        assert!(gave_up_connecting(start), "{:?}", start.elapsed());
+    }
+
     #[tokio::test]
     async fn a_silent_http_server_is_given_up_on() {
         let port = silent_server(b"");
@@ -586,5 +654,95 @@ mod tests {
         let err = get_allowing_plaintext_ftp(&url).await.unwrap_err();
         assert!(err.starts_with("Error retrieving file"), "{err}");
         assert!(gave_up(start));
+    }
+
+    #[cfg(feature = "ftp")]
+    #[tokio::test]
+    async fn an_anonymous_login_written_out_is_sent_as_written() {
+        let (port, commands) = mock_ftp_server(b"public");
+        let url = format!("ftp://anonymous:guest@localhost:{port}/f");
+        let bytes = get_allowing_plaintext_ftp(&url).await.unwrap();
+        assert_eq!(&bytes[..], b"public");
+        let commands = commands.lock().unwrap();
+        for expected in ["USER anonymous", "PASS guest"] {
+            assert!(commands.iter().any(|c| c == expected), "{commands:?}");
+        }
+    }
+
+    /// Answers `AUTH` with `234`, speaks TLS with a certificate no system trusts and
+    /// reports whether the client went on to send anything over it. (A finished
+    /// handshake says nothing: some TLS libraries check the certificate after it.)
+    #[cfg(feature = "ftp")]
+    fn ftp_server_with_a_bad_certificate() -> (u16, std::sync::mpsc::Receiver<bool>) {
+        use tokio_rustls::rustls;
+
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![made.cert.der().clone()], key.into())
+            .unwrap();
+        let config = Arc::new(config);
+        let control = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = control.local_addr().unwrap().port();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut stream = control.accept().unwrap().0;
+            stream.set_read_timeout(Some(STALL_TIMEOUT)).unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            stream.write_all(b"220 ready\r\n").unwrap();
+            assert!(lines.next().unwrap().unwrap().starts_with("AUTH"));
+            stream.write_all(b"234 go ahead\r\n").unwrap();
+            let mut tls = rustls::ServerConnection::new(config).unwrap();
+            while tls.is_handshaking() {
+                if tls.complete_io(&mut stream).is_err() {
+                    break;
+                }
+            }
+            let mut secured = rustls::Stream::new(&mut tls, &mut stream);
+            let sent = matches!(secured.read(&mut [0; 64]), Ok(length) if length > 0);
+            sender.send(sent).unwrap();
+            drop(stream);
+            // The plaintext retry: a new connection, with no `AUTH`.
+            let Ok((mut stream, _)) = control.accept() else {
+                return;
+            };
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            stream.write_all(b"220 ready\r\n").unwrap();
+            while let Some(Ok(line)) = lines.next() {
+                let reply = match line.split(' ').next().unwrap_or("") {
+                    "USER" => "230 in",
+                    _ => "530 enough",
+                };
+                stream.write_all(format!("{reply}\r\n").as_bytes()).unwrap();
+            }
+        });
+        (port, receiver)
+    }
+
+    #[cfg(feature = "ftp")]
+    #[tokio::test]
+    async fn a_bad_ftp_certificate_is_refused() {
+        let (port, trusted) = ftp_server_with_a_bad_certificate();
+        let err = get(&format!("ftp://u:p@localhost:{port}/f"))
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("Failed to secure FTP connection"), "{err}");
+        assert!(!trusted.recv().unwrap(), "the certificate was accepted");
+    }
+
+    #[cfg(feature = "ftp")]
+    #[tokio::test]
+    async fn a_bad_ftp_certificate_is_what_the_plaintext_variant_gets_past() {
+        let (port, trusted) = ftp_server_with_a_bad_certificate();
+        let err = get_allowing_plaintext_ftp(&format!("ftp://u:p@localhost:{port}/f"))
+            .await
+            .unwrap_err();
+        // It got as far as fetching, in plaintext, where this server gives up.
+        assert!(err.starts_with("Error retrieving file"), "{err}");
+        assert!(!trusted.recv().unwrap(), "the certificate was accepted");
     }
 }
