@@ -576,4 +576,94 @@ mod tests {
         assert!(err.starts_with("Error retrieving file"), "{err}");
         assert!(gave_up(start));
     }
+
+    #[cfg(feature = "ftp")]
+    #[tokio::test]
+    async fn an_anonymous_login_written_out_is_sent_as_written() {
+        let (port, commands) = mock_ftp_server(b"public");
+        let url = format!("ftp://anonymous:guest@localhost:{port}/f");
+        let bytes = get_allowing_plaintext_ftp(&url).await.unwrap();
+        assert_eq!(&bytes[..], b"public");
+        let commands = commands.lock().unwrap();
+        for expected in ["USER anonymous", "PASS guest"] {
+            assert!(commands.iter().any(|c| c == expected), "{commands:?}");
+        }
+    }
+
+    /// Answers `AUTH` with `234`, speaks TLS with a certificate no system trusts and
+    /// reports whether the client went on to send anything over it. (A finished
+    /// handshake says nothing: some TLS libraries check the certificate after it.)
+    #[cfg(feature = "ftp")]
+    fn ftp_server_with_a_bad_certificate() -> (u16, std::sync::mpsc::Receiver<bool>) {
+        use tokio_rustls::rustls;
+
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![made.cert.der().clone()], key.into())
+            .unwrap();
+        let config = Arc::new(config);
+        let control = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = control.local_addr().unwrap().port();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut stream = control.accept().unwrap().0;
+            stream.set_read_timeout(Some(STALL_TIMEOUT)).unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            stream.write_all(b"220 ready\r\n").unwrap();
+            assert!(lines.next().unwrap().unwrap().starts_with("AUTH"));
+            stream.write_all(b"234 go ahead\r\n").unwrap();
+            let mut tls = rustls::ServerConnection::new(config).unwrap();
+            while tls.is_handshaking() {
+                if tls.complete_io(&mut stream).is_err() {
+                    break;
+                }
+            }
+            let mut secured = rustls::Stream::new(&mut tls, &mut stream);
+            let sent = matches!(secured.read(&mut [0; 64]), Ok(length) if length > 0);
+            sender.send(sent).unwrap();
+            drop(stream);
+            // The plaintext retry: a new connection, with no `AUTH`.
+            let Ok((mut stream, _)) = control.accept() else {
+                return;
+            };
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            stream.write_all(b"220 ready\r\n").unwrap();
+            while let Some(Ok(line)) = lines.next() {
+                let reply = match line.split(' ').next().unwrap_or("") {
+                    "USER" => "230 in",
+                    _ => "530 enough",
+                };
+                stream.write_all(format!("{reply}\r\n").as_bytes()).unwrap();
+            }
+        });
+        (port, receiver)
+    }
+
+    #[cfg(feature = "ftp")]
+    #[tokio::test]
+    async fn a_bad_ftp_certificate_is_refused() {
+        let (port, trusted) = ftp_server_with_a_bad_certificate();
+        let err = get(&format!("ftp://u:p@localhost:{port}/f"))
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("Failed to secure FTP connection"), "{err}");
+        assert!(!trusted.recv().unwrap(), "the certificate was accepted");
+    }
+
+    #[cfg(feature = "ftp")]
+    #[tokio::test]
+    async fn a_bad_ftp_certificate_is_what_the_plaintext_variant_gets_past() {
+        let (port, trusted) = ftp_server_with_a_bad_certificate();
+        let err = get_allowing_plaintext_ftp(&format!("ftp://u:p@localhost:{port}/f"))
+            .await
+            .unwrap_err();
+        // It got as far as fetching, in plaintext, where this server gives up.
+        assert!(err.starts_with("Error retrieving file"), "{err}");
+        assert!(!trusted.recv().unwrap(), "the certificate was accepted");
+    }
 }
