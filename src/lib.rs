@@ -378,6 +378,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_one_letter_scheme_is_a_path() {
+        let err = get("z:no-such-file").await.unwrap_err();
+        assert_eq!(err, "File does not exist: z:no-such-file");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_ftp_is_an_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            let reply = "HTTP/1.1 302 Found\r\nLocation: ftp://127.0.0.1:1/f\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        let err = get(&url).await.unwrap_err();
+        assert!(err.starts_with("Request failed"), "{err}");
+    }
+
+    #[tokio::test]
     async fn http_redirects_are_followed() {
         let target = http_server("200 OK");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

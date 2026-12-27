@@ -22,6 +22,8 @@ async fn main() -> Result<(), String> {
 
 `get(source: &str)` returns `Result<bytes::Bytes, String>` (to name the type, add
 `bytes = "1"`). It must run inside a Tokio runtime.
+Anything that does not parse as a URL, or whose scheme is a single letter (a Windows drive), is
+read as a file path. A redirect to anything but `http` or `https` is an error.
 Relative paths are resolved against the current directory, HTTP redirects are followed,
 and a server that sends nothing for 30 seconds is an error. Connecting is limited to 30 seconds for
 each address tried; looking up the server name has no limit.
