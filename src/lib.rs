@@ -16,6 +16,10 @@ struct ReadmeDoctests;
 /// How long a server may send nothing before the request is given up.
 const STALL_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 
+/// How long each attempt to connect to one address may take. The test value is under the
+/// two seconds after which Windows refuses a connection that the listener has no room for.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+
 /// Gets the contents of a file path or a `file`, `http`, `https`, `ftp` or `ftps` URL.
 ///
 /// Anything that does not parse as a URL, and anything whose scheme is a single letter
@@ -81,7 +85,7 @@ async fn get_file(path: PathBuf) -> Result<Bytes, String> {
 
 async fn get_http(url: Url) -> Result<Bytes, String> {
     let builder = reqwest::Client::builder()
-        .connect_timeout(STALL_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(STALL_TIMEOUT);
     // The test's HTTPS server has a certificate that only the test knows.
     #[cfg(test)]
@@ -125,7 +129,7 @@ fn server_address(url: &Url, host: &str) -> String {
 /// Connects with a time limit, and limits how long each read and write may wait.
 #[cfg(feature = "ftp")]
 fn dial(address: SocketAddr) -> std::io::Result<TcpStream> {
-    let stream = TcpStream::connect_timeout(&address, STALL_TIMEOUT)?;
+    let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
     stream.set_read_timeout(Some(STALL_TIMEOUT))?;
     stream.set_write_timeout(Some(STALL_TIMEOUT))?;
     Ok(stream)
@@ -511,6 +515,49 @@ mod tests {
     /// Whether the request was given up on before the silent server hung up.
     fn gave_up(start: Instant) -> bool {
         start.elapsed() < STALL_TIMEOUT * 4
+    }
+
+    /// A listener that never accepts, with its queue of waiting connections filled, so
+    /// that the next attempt to connect to it gets no answer.
+    fn unanswering_server() -> (TcpListener, Vec<std::net::TcpStream>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut waiting = Vec::new();
+        while let Ok(stream) =
+            std::net::TcpStream::connect_timeout(&address, Duration::from_millis(300))
+        {
+            waiting.push(stream);
+            assert!(waiting.len() < 10_000, "the queue never filled");
+        }
+        (listener, waiting)
+    }
+
+    /// Whether connecting was given up on at the limit: not at once, and before the
+    /// operating system would have given up by itself.
+    fn gave_up_connecting(start: Instant) -> bool {
+        let waited = start.elapsed();
+        waited > CONNECT_TIMEOUT * 9 / 10 && waited < CONNECT_TIMEOUT * 17 / 10
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_http_connection_is_given_up_on() {
+        let (listener, _waiting) = unanswering_server();
+        let port = listener.local_addr().unwrap().port();
+        let start = Instant::now();
+        let err = get(&format!("http://127.0.0.1:{port}/")).await.unwrap_err();
+        assert!(err.starts_with("Request failed"), "{err}");
+        assert!(gave_up_connecting(start), "{:?}", start.elapsed());
+    }
+
+    #[cfg(feature = "ftp")]
+    #[tokio::test]
+    async fn an_unanswered_ftp_connection_is_given_up_on() {
+        let (listener, _waiting) = unanswering_server();
+        let port = listener.local_addr().unwrap().port();
+        let start = Instant::now();
+        let err = get(&format!("ftp://127.0.0.1:{port}/f")).await.unwrap_err();
+        assert!(err.starts_with("Failed to connect"), "{err}");
+        assert!(gave_up_connecting(start), "{:?}", start.elapsed());
     }
 
     #[tokio::test]
